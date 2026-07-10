@@ -1,0 +1,299 @@
+package rule
+
+import (
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/influxdata/telegraf/metric"
+	"github.com/influxdata/telegraf/testutil"
+)
+
+// newTestRule wires a Rule processor up against a real (in-memory) Redis
+// instance -- trySetFiring/clearFiring/Apply all go through the real
+// client, same code path production uses, just without a network hop.
+func newTestRule(t *testing.T, rules []RuleConfig) (*Rule, *miniredis.Miniredis) {
+	t.Helper()
+	mr := miniredis.RunT(t)
+
+	r := &Rule{
+		RedisHost: mr.Host(),
+		RedisPort: mustAtoi(t, mr.Port()),
+		Rules:     rules,
+		Log:       testutil.Logger{Name: "processors.rule"},
+	}
+	if err := r.Init(); err != nil {
+		t.Fatalf("Init() failed: %v", err)
+	}
+	return r, mr
+}
+
+func mustAtoi(t *testing.T, s string) int {
+	t.Helper()
+	n := 0
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			t.Fatalf("not a port number: %q", s)
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n
+}
+
+func swarmRule() RuleConfig {
+	return RuleConfig{
+		ID:          "rule-1",
+		Name:        "swarm-alert",
+		Table:       "hive_metrics",
+		Enabled:     true,
+		TTL:         "5m",
+		Identifiers: []string{"hive_id"},
+		Conditions: []Condition{
+			{Column: "temperature", Operator: ">", Value: 35.0},
+		},
+	}
+}
+
+func TestApply_FirstMatchEmitsMatchFlag(t *testing.T) {
+	r, _ := newTestRule(t, []RuleConfig{swarmRule()})
+
+	m := metric.New("hive_metrics", map[string]string{"hive_id": "hive-1"}, map[string]interface{}{"temperature": 40.0}, fixedTime)
+	out := r.Apply(m)
+
+	if len(out) != 1 {
+		t.Fatalf("expected 1 output metric, got %d", len(out))
+	}
+	flag, _ := out[0].GetTag(flagTag)
+	if flag != flagValueMatch {
+		t.Errorf("expected flag=%q, got %q", flagValueMatch, flag)
+	}
+}
+
+func TestApply_RepeatMatchIsSuppressed(t *testing.T) {
+	r, _ := newTestRule(t, []RuleConfig{swarmRule()})
+	m := metric.New("hive_metrics", map[string]string{"hive_id": "hive-1"}, map[string]interface{}{"temperature": 40.0}, fixedTime)
+
+	first := r.Apply(m)
+	second := r.Apply(m)
+
+	if len(first) != 1 {
+		t.Fatalf("expected first match to emit 1 event, got %d", len(first))
+	}
+	if len(second) != 0 {
+		t.Fatalf("expected repeat match to emit 0 events (suppressed), got %d", len(second))
+	}
+}
+
+func TestApply_ClearEmittedAfterConditionStopsMatching(t *testing.T) {
+	r, _ := newTestRule(t, []RuleConfig{swarmRule()})
+	matching := metric.New("hive_metrics", map[string]string{"hive_id": "hive-1"}, map[string]interface{}{"temperature": 40.0}, fixedTime)
+	notMatching := metric.New("hive_metrics", map[string]string{"hive_id": "hive-1"}, map[string]interface{}{"temperature": 20.0}, fixedTime)
+
+	r.Apply(matching)
+	out := r.Apply(notMatching)
+
+	if len(out) != 1 {
+		t.Fatalf("expected 1 clear event, got %d", len(out))
+	}
+	flag, _ := out[0].GetTag(flagTag)
+	if flag != flagValueClear {
+		t.Errorf("expected flag=%q, got %q", flagValueClear, flag)
+	}
+}
+
+func TestApply_ClearNotEmittedWhenNeverFired(t *testing.T) {
+	r, _ := newTestRule(t, []RuleConfig{swarmRule()})
+	notMatching := metric.New("hive_metrics", map[string]string{"hive_id": "hive-1"}, map[string]interface{}{"temperature": 20.0}, fixedTime)
+
+	out := r.Apply(notMatching)
+
+	if len(out) != 0 {
+		t.Fatalf("expected 0 events for a condition that was never firing, got %d", len(out))
+	}
+}
+
+func TestApply_MatchClearMatchCycle(t *testing.T) {
+	r, _ := newTestRule(t, []RuleConfig{swarmRule()})
+	hot := metric.New("hive_metrics", map[string]string{"hive_id": "hive-1"}, map[string]interface{}{"temperature": 40.0}, fixedTime)
+	cool := metric.New("hive_metrics", map[string]string{"hive_id": "hive-1"}, map[string]interface{}{"temperature": 20.0}, fixedTime)
+
+	out1 := r.Apply(hot)  // match
+	out2 := r.Apply(hot)  // suppressed repeat
+	out3 := r.Apply(cool) // clear
+	out4 := r.Apply(hot)  // match again -- fresh, not suppressed
+
+	if len(out1) != 1 || mustFlag(t, out1[0]) != flagValueMatch {
+		t.Errorf("1st apply: expected a match event")
+	}
+	if len(out2) != 0 {
+		t.Errorf("2nd apply (repeat): expected no event, got %d", len(out2))
+	}
+	if len(out3) != 1 || mustFlag(t, out3[0]) != flagValueClear {
+		t.Errorf("3rd apply: expected a clear event")
+	}
+	if len(out4) != 1 || mustFlag(t, out4[0]) != flagValueMatch {
+		t.Errorf("4th apply: expected a fresh match event (not suppressed)")
+	}
+}
+
+func mustFlag(t *testing.T, m interface{ GetTag(string) (string, bool) }) string {
+	t.Helper()
+	flag, ok := m.GetTag(flagTag)
+	if !ok {
+		t.Fatal("output metric missing flag tag")
+	}
+	return flag
+}
+
+func TestApply_UnrelatedIdentifiersDoNotShareFiringState(t *testing.T) {
+	r, _ := newTestRule(t, []RuleConfig{swarmRule()})
+	hive1 := metric.New("hive_metrics", map[string]string{"hive_id": "hive-1"}, map[string]interface{}{"temperature": 40.0}, fixedTime)
+	hive2 := metric.New("hive_metrics", map[string]string{"hive_id": "hive-2"}, map[string]interface{}{"temperature": 40.0}, fixedTime)
+
+	out1 := r.Apply(hive1)
+	out2 := r.Apply(hive2)
+
+	if len(out1) != 1 || mustFlag(t, out1[0]) != flagValueMatch {
+		t.Error("hive-1's first match should fire")
+	}
+	if len(out2) != 1 || mustFlag(t, out2[0]) != flagValueMatch {
+		t.Error("hive-2's first match should fire independently of hive-1's firing state")
+	}
+}
+
+func TestApply_TwoRulesOnSameTableEvaluatedIndependently(t *testing.T) {
+	// Two unrelated rules on the same table/metric (temperature, humidity)
+	// -- both should get their own chance to report, not first-match-wins.
+	tempRule := swarmRule()
+	humidityRule := RuleConfig{
+		ID:      "rule-2",
+		Name:    "humidity-alert",
+		Table:   "hive_metrics",
+		Enabled: true,
+		TTL:     "5m",
+		Conditions: []Condition{
+			{Column: "humidity", Operator: ">", Value: 70.0},
+		},
+	}
+	r, _ := newTestRule(t, []RuleConfig{tempRule, humidityRule})
+
+	m := metric.New(
+		"hive_metrics",
+		map[string]string{"hive_id": "hive-1"},
+		map[string]interface{}{"temperature": 40.0, "humidity": 80.0},
+		fixedTime,
+	)
+
+	out := r.Apply(m)
+
+	if len(out) != 2 {
+		t.Fatalf("expected both rules to independently match, got %d output metrics", len(out))
+	}
+	matched := map[string]bool{}
+	for _, o := range out {
+		name, _ := o.GetTag(matchedRuleTag)
+		matched[name] = true
+	}
+	if !matched["swarm-alert"] || !matched["humidity-alert"] {
+		t.Errorf("expected both swarm-alert and humidity-alert to match, got %v", matched)
+	}
+}
+
+func TestApply_DisabledRuleNeverMatches(t *testing.T) {
+	rc := swarmRule()
+	rc.Enabled = false
+	r, _ := newTestRule(t, []RuleConfig{rc})
+
+	m := metric.New("hive_metrics", map[string]string{"hive_id": "hive-1"}, map[string]interface{}{"temperature": 40.0}, fixedTime)
+	out := r.Apply(m)
+
+	if len(out) != 0 {
+		t.Errorf("expected a disabled rule to never match, got %d events", len(out))
+	}
+}
+
+func TestApply_WrongTableNeverMatches(t *testing.T) {
+	r, _ := newTestRule(t, []RuleConfig{swarmRule()}) // Table: "hive_metrics"
+
+	m := metric.New("device_status", map[string]string{"hive_id": "hive-1"}, map[string]interface{}{"temperature": 40.0}, fixedTime)
+	out := r.Apply(m)
+
+	if len(out) != 0 {
+		t.Errorf("expected a rule to never match a metric on a different table, got %d events", len(out))
+	}
+}
+
+func TestTrySetFiring_RefreshesTTLOnRepeatMatch(t *testing.T) {
+	r, mr := newTestRule(t, []RuleConfig{swarmRule()})
+	m := metric.New("hive_metrics", map[string]string{"hive_id": "hive-1"}, map[string]interface{}{"temperature": 40.0}, fixedTime)
+
+	r.Apply(m)
+	key := firingKey(&r.Rules[0], m)
+	mr.FastForward(4 * time.Minute) // 4 of the rule's 5-minute TTL
+	if !mr.Exists(key) {
+		t.Fatal("firing key should still exist before original TTL would have expired")
+	}
+
+	r.Apply(m) // repeat match -- should refresh (not reset) the TTL
+	mr.FastForward(2 * time.Minute)
+	if !mr.Exists(key) {
+		t.Error("firing key should have survived past the original TTL thanks to the heartbeat refresh")
+	}
+}
+
+func TestTrySetFiring_TTLExpiryAllowsFreshMatchWithNoClear(t *testing.T) {
+	// If the TTL lapses with no repeat match and no clear (condition just
+	// stopped being observed at all), the firing key silently expires --
+	// the next match is then treated as fresh, not a repeat.
+	rc := swarmRule()
+	rc.TTL = "1s"
+	r, mr := newTestRule(t, []RuleConfig{rc})
+	m := metric.New("hive_metrics", map[string]string{"hive_id": "hive-1"}, map[string]interface{}{"temperature": 40.0}, fixedTime)
+
+	first := r.Apply(m)
+	mr.FastForward(2 * time.Second)
+	second := r.Apply(m)
+
+	if len(first) != 1 || mustFlag(t, first[0]) != flagValueMatch {
+		t.Fatal("expected first match to fire")
+	}
+	if len(second) != 1 || mustFlag(t, second[0]) != flagValueMatch {
+		t.Error("expected a fresh match after TTL expiry, not a suppressed repeat")
+	}
+}
+
+func TestInit_RejectsInvalidJoin(t *testing.T) {
+	rc := RuleConfig{
+		ID:      "rule-1",
+		Name:    "bad-join",
+		Table:   "hive_metrics",
+		Enabled: true,
+		Conditions: []Condition{
+			{Column: "a", Operator: "==", Value: 1.0},
+			{Column: "b", Operator: "==", Value: 2.0, Join: "XOR"},
+		},
+	}
+	mr := miniredis.RunT(t)
+	r := &Rule{RedisHost: mr.Host(), RedisPort: mustAtoi(t, mr.Port()), Rules: []RuleConfig{rc}, Log: testutil.Logger{}}
+
+	if err := r.Init(); err == nil {
+		t.Error("expected Init() to reject an invalid Join value, got nil error")
+	}
+}
+
+func TestInit_RejectsMissingID(t *testing.T) {
+	rc := RuleConfig{
+		Name:    "no-id",
+		Table:   "hive_metrics",
+		Enabled: true,
+		Conditions: []Condition{
+			{Column: "a", Operator: "==", Value: 1.0},
+		},
+	}
+	mr := miniredis.RunT(t)
+	r := &Rule{RedisHost: mr.Host(), RedisPort: mustAtoi(t, mr.Port()), Rules: []RuleConfig{rc}, Log: testutil.Logger{}}
+
+	if err := r.Init(); err == nil {
+		t.Error("expected Init() to reject a rule with no ID, got nil error")
+	}
+}
