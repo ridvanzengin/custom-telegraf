@@ -77,6 +77,73 @@ config and the generation step, this repo only parses what it's given. If
 you're designing a new plugin's config shape, that's a two-repo
 conversation, not something to finalize unilaterally here.
 
+### `processors.rule` / `outputs.celery`, finalized
+
+The two existing custom plugins' config shape is settled (see
+`iotops-workspace/ROADMAP.md` for the full decision history):
+
+```toml
+[[processors.rule]]
+  redis_host = "redis"
+  redis_port = 6379
+  redis_password = ""
+  redis_db = 0
+
+  [[processors.rule.rules]]
+    name = "swarm-alert"
+    description = "..."
+    category = "hive-health"        # free text, UI grouping/filtering only
+    event_type = "threshold_breach" # free text
+    severity = "high"               # low | medium | high | critical
+    message = "Hive {device_id} swarm risk: temperature {temperature}"
+    enabled = true
+    priority = 0
+    table = "hive_metrics"    # measurement/hypertable this rule evaluates against
+    operator = "AND"          # or "OR"
+    ttl = "5m"                # Go duration string, time.ParseDuration; defaults to 5m
+    identifiers = ["device_id"]  # tag/field names hashed into the firing-state key, in order
+
+    [[processors.rule.rules.conditions]]
+      column = "temperature"   # column/field name on `table`
+      operator = ">"           # > >= < <= == !=
+      value = 36.0
+
+[[outputs.celery]]
+  redis_host = "redis"
+  redis_port = 6379
+  redis_password = ""
+  redis_db = 0
+  target_queue = "celery"
+  task_name = "automater.tasks.log_rule_match"
+```
+
+Notes for anyone touching either plugin:
+- `table` lives once per rule, not per condition — every condition in a
+  rule always evaluates against the same measurement (no cross-table
+  correlation, deferred; see roadmap). The rule processor skips a rule
+  entirely for any metric whose `telegraf.Metric.Name()` doesn't match.
+- On a match or clear, the rule processor stamps `matched_rule`, `flag`
+  (`"match"` or `"clear"`), `rule_category`, `rule_severity`,
+  `rule_event_type` tags and a `rule_message` field (its `{field}`
+  placeholders already interpolated against the metric) onto it — these
+  are fixed keys, not configurable. The celery output plugin doesn't need
+  to know about any of this; it just forwards the metric's full tag/field
+  set as the Celery task's kwargs.
+- Redis tracks each occurrence's firing state under
+  `automater:firing:{rule_name}:{identifiers_hash}`: the first matching
+  metric sets it and emits `flag="match"`; further matches refresh its TTL
+  (a heartbeat, not a reset) without re-emitting; the first metric that
+  stops matching deletes it and emits `flag="clear"`. A metric that was
+  never firing and still doesn't match produces nothing (no rule is
+  "returned" for it) — a fresh deploy doesn't spam clear events for every
+  currently-non-matching device, since `DEL` on a key that was never set
+  reports zero keys removed. See `iotops-workspace/ROADMAP.md`'s
+  match/clear design note for the full reasoning.
+- The two plugins share one Redis instance in practice (firing state +
+  Celery broker) but each gets its own `redis_db` — that's why both
+  configs repeat the same four `redis_*` fields independently rather than
+  sharing a single Redis config block.
+
 ## Version pinning
 
 `go.mod`'s `github.com/influxdata/telegraf` version and the `go` directive
