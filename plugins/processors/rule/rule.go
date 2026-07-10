@@ -71,10 +71,20 @@ const defaultTTL = 5 * time.Minute
 // Condition is a single field comparison. Value's concrete type comes from
 // however the TOML/JSON source represented it (float64, int64, string,
 // bool); evaluateCondition coerces as needed per operator.
+//
+// Join is how this condition combines with the *running result of every
+// condition before it* in the list -- AND or OR, evaluated strictly
+// left-to-right (no operator precedence, no parentheses: "a AND b OR c" is
+// always (a AND b) OR c, never a AND (b OR c)). This makes mixed chains
+// like "a==1 AND b>3 OR c<5" expressible, which a single per-Rule AND/OR
+// (the original flat design, see ROADMAP.md) couldn't. Join is ignored for
+// Conditions[0] -- there's no prior result for the first condition to
+// combine with.
 type Condition struct {
 	Column   string `toml:"column"`
 	Operator string `toml:"operator"`
 	Value    any    `toml:"value"`
+	Join     string `toml:"join"`
 }
 
 // RuleConfig is one rule: the measurement/table it applies to, an AND/OR
@@ -103,7 +113,6 @@ type RuleConfig struct {
 	// different measurement from spuriously matching.
 	Table string `toml:"table"`
 
-	Operator    string      `toml:"operator"`
 	TTL         string      `toml:"ttl"`
 	Identifiers []string    `toml:"identifiers"`
 	Conditions  []Condition `toml:"conditions"`
@@ -145,10 +154,17 @@ func (r *Rule) Init() error {
 		if len(rc.Conditions) == 0 {
 			return fmt.Errorf("rule %q: at least one condition is required", rc.Name)
 		}
-		switch strings.ToUpper(rc.Operator) {
-		case "AND", "OR":
-		default:
-			return fmt.Errorf("rule %q: operator must be AND or OR, got %q", rc.Name, rc.Operator)
+		// Conditions[0].Join is never read (nothing precedes the first
+		// condition to combine with), so it's not validated here either --
+		// only the ones that actually get evaluated.
+		for j, c := range rc.Conditions[1:] {
+			switch strings.ToUpper(c.Join) {
+			case "AND", "OR":
+			default:
+				return fmt.Errorf(
+					"rule %q: condition %d: join must be AND or OR, got %q", rc.Name, j+1, c.Join,
+				)
+			}
 		}
 		if rc.TTL == "" {
 			rc.ttl = defaultTTL
@@ -258,24 +274,25 @@ func (r *Rule) annotate(m telegraf.Metric, rc *RuleConfig, flag string) {
 	}
 }
 
+// evaluateConditions folds rc.Conditions left-to-right: the first
+// condition seeds the result, then each subsequent condition's own Join
+// (AND/OR) combines it with the running result so far. No precedence, no
+// parentheses -- "a==1 AND b>3 OR c<5" is always (a==1 AND b>3) OR c<5.
 func evaluateConditions(rc *RuleConfig, m telegraf.Metric) bool {
-	isOr := strings.EqualFold(rc.Operator, "OR")
-	for _, c := range rc.Conditions {
+	result := evaluateCondition(rc.Conditions[0], m)
+	for _, c := range rc.Conditions[1:] {
 		ok := evaluateCondition(c, m)
-		if isOr && ok {
-			return true
-		}
-		if !isOr && !ok {
-			return false
+		if strings.EqualFold(c.Join, "OR") {
+			result = result || ok
+		} else {
+			result = result && ok
 		}
 	}
-	// AND: every condition passed without an early false -> true.
-	// OR: no condition matched -> false.
-	return !isOr
+	return result
 }
 
 func evaluateCondition(c Condition, m telegraf.Metric) bool {
-	fv, ok := m.GetField(c.Column)
+	fv, ok := columnValue(m, c.Column)
 	if !ok {
 		return false
 	}
@@ -411,6 +428,22 @@ func identifierValue(m telegraf.Metric, name string) string {
 		return fmt.Sprintf("%v", v)
 	}
 	return ""
+}
+
+// columnValue looks up name as a tag first, then a field -- a Condition's
+// Column is authored against the DB schema (see SchemaConditionBuilder),
+// where tag-promoted columns (apiary_id, hive_id, ...) and ordinary fields
+// (humidity, temperature, ...) are presented identically, so evaluation
+// must check both, not just fields. Same lookup order as identifierValue,
+// but returns the raw value (for numeric comparison) instead of a string.
+func columnValue(m telegraf.Metric, name string) (any, bool) {
+	if v, ok := m.GetTag(name); ok {
+		return v, true
+	}
+	if v, ok := m.GetField(name); ok {
+		return v, true
+	}
+	return nil, false
 }
 
 // interpolateMessage substitutes {name} placeholders in template with the

@@ -99,7 +99,6 @@ The two existing custom plugins' config shape is settled (see
     enabled = true
     priority = 0
     table = "hive_metrics"    # measurement/hypertable this rule evaluates against
-    operator = "AND"          # or "OR"
     ttl = "5m"                # Go duration string, time.ParseDuration; defaults to 5m
     identifiers = ["device_id"]  # tag/field names hashed into the firing-state key, in order
 
@@ -107,6 +106,14 @@ The two existing custom plugins' config shape is settled (see
       column = "temperature"   # column/field name on `table`
       operator = ">"           # > >= < <= == !=
       value = 36.0
+      join = "AND"              # joins this condition to the *previous* one; ignored on the first condition
+
+    [[processors.rule.rules.conditions]]
+      column = "humidity"
+      operator = "<"
+      value = 40.0
+      join = "OR"                # conditions fold left-to-right, no precedence/parentheses:
+                                  # this rule means (temperature > 36.0) OR (humidity < 40.0)
 
 [[outputs.celery]]
   redis_host = "redis"
