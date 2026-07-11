@@ -44,6 +44,8 @@ func swarmRule() RuleConfig {
 	return RuleConfig{
 		ID:          "rule-1",
 		Name:        "swarm-alert",
+		AutomaterID: "automater-1",
+		ProjectID:   "project-1",
 		Table:       "hive_metrics",
 		Enabled:     true,
 		TTL:         "5m",
@@ -66,6 +68,33 @@ func TestApply_FirstMatchEmitsMatchFlag(t *testing.T) {
 	flag, _ := out[0].GetTag(flagTag)
 	if flag != flagValueMatch {
 		t.Errorf("expected flag=%q, got %q", flagValueMatch, flag)
+	}
+}
+
+func TestApply_StampsRuleAndAttributionTags(t *testing.T) {
+	// The Celery event consumer attributes a persisted Event back to a
+	// project from these tags alone, with no reverse DB lookup -- so
+	// annotate() stamping the right values here is what the whole events
+	// feature depends on.
+	r, _ := newTestRule(t, []RuleConfig{swarmRule()})
+	m := metric.New("hive_metrics", map[string]string{"hive_id": "hive-1"}, map[string]interface{}{"temperature": 40.0}, fixedTime)
+
+	out := r.Apply(m)
+
+	if len(out) != 1 {
+		t.Fatalf("expected 1 output metric, got %d", len(out))
+	}
+	wantTags := map[string]string{
+		matchedRuleTag:   "swarm-alert",
+		matchedRuleIDTag: "rule-1",
+		automaterIDTag:   "automater-1",
+		projectIDTag:     "project-1",
+	}
+	for key, want := range wantTags {
+		got, ok := out[0].GetTag(key)
+		if !ok || got != want {
+			t.Errorf("tag %q: got %q (present=%v), want %q", key, got, ok, want)
+		}
 	}
 }
 
@@ -166,10 +195,12 @@ func TestApply_TwoRulesOnSameTableEvaluatedIndependently(t *testing.T) {
 	// -- both should get their own chance to report, not first-match-wins.
 	tempRule := swarmRule()
 	humidityRule := RuleConfig{
-		ID:      "rule-2",
-		Name:    "humidity-alert",
-		Table:   "hive_metrics",
-		Enabled: true,
+		ID:          "rule-2",
+		Name:        "humidity-alert",
+		AutomaterID: "automater-1",
+		ProjectID:   "project-1",
+		Table:       "hive_metrics",
+		Enabled:     true,
 		TTL:     "5m",
 		Conditions: []Condition{
 			{Column: "humidity", Operator: ">", Value: 70.0},
@@ -264,10 +295,12 @@ func TestTrySetFiring_TTLExpiryAllowsFreshMatchWithNoClear(t *testing.T) {
 
 func TestInit_RejectsInvalidJoin(t *testing.T) {
 	rc := RuleConfig{
-		ID:      "rule-1",
-		Name:    "bad-join",
-		Table:   "hive_metrics",
-		Enabled: true,
+		ID:          "rule-1",
+		Name:        "bad-join",
+		AutomaterID: "automater-1",
+		ProjectID:   "project-1",
+		Table:       "hive_metrics",
+		Enabled:     true,
 		Conditions: []Condition{
 			{Column: "a", Operator: "==", Value: 1.0},
 			{Column: "b", Operator: "==", Value: 2.0, Join: "XOR"},
@@ -295,5 +328,25 @@ func TestInit_RejectsMissingID(t *testing.T) {
 
 	if err := r.Init(); err == nil {
 		t.Error("expected Init() to reject a rule with no ID, got nil error")
+	}
+}
+
+func TestInit_RejectsMissingAttribution(t *testing.T) {
+	base := swarmRule()
+
+	noAutomater := base
+	noAutomater.AutomaterID = ""
+	noProject := base
+	noProject.ProjectID = ""
+
+	for name, rc := range map[string]RuleConfig{"automater_id": noAutomater, "project_id": noProject} {
+		t.Run(name, func(t *testing.T) {
+			mr := miniredis.RunT(t)
+			r := &Rule{RedisHost: mr.Host(), RedisPort: mustAtoi(t, mr.Port()), Rules: []RuleConfig{rc}, Log: testutil.Logger{}}
+
+			if err := r.Init(); err == nil {
+				t.Errorf("expected Init() to reject a rule with no %s, got nil error", name)
+			}
+		})
 	}
 }
