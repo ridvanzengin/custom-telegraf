@@ -90,6 +90,9 @@ The two existing custom plugins' config shape is settled (see
   redis_db = 0
 
   [[processors.rule.rules]]
+    id = "b3f3f8b2-8f2a-4b1a-9b3a-2f6b3c4d5e6f"             # this Rule's own UUID; required
+    automater_id = "a1b2c3d4-1111-2222-3333-444455556666"  # the Automater this rule is deployed under; required
+    project_id = "f6e5d4c3-9999-8888-7777-666655554444"    # the Project that Automater belongs to; required
     name = "swarm-alert"
     description = "..."
     category = "hive-health"        # free text, UI grouping/filtering only
@@ -100,7 +103,8 @@ The two existing custom plugins' config shape is settled (see
     priority = 0
     table = "hive_metrics"    # measurement/hypertable this rule evaluates against
     ttl = "5m"                # Go duration string, time.ParseDuration; defaults to 5m
-    identifiers = ["device_id"]  # tag/field names hashed into the firing-state key, in order
+    identifiers = ["device_id"]  # tag/field names hashed into the firing-state key, in order;
+                                  # names (not values) also stamped as the identifier_keys tag
 
     [[processors.rule.rules.conditions]]
       column = "temperature"   # column/field name on `table`
@@ -129,15 +133,26 @@ Notes for anyone touching either plugin:
   rule always evaluates against the same measurement (no cross-table
   correlation, deferred; see roadmap). The rule processor skips a rule
   entirely for any metric whose `telegraf.Metric.Name()` doesn't match.
-- On a match or clear, the rule processor stamps `matched_rule`, `flag`
-  (`"match"` or `"clear"`), `rule_category`, `rule_severity`,
-  `rule_event_type` tags and a `rule_message` field (its `{field}`
+- On a match or clear, the rule processor stamps `matched_rule` (Name),
+  `matched_rule_id` (ID), `automater_id`, `project_id`, `flag` (`"match"`
+  or `"clear"`), `rule_category`, `rule_severity`, `rule_event_type`,
+  `identifier_keys` tags and a `rule_message` field (its `{field}`
   placeholders already interpolated against the metric) onto it — these
-  are fixed keys, not configurable. The celery output plugin doesn't need
-  to know about any of this; it just forwards the metric's full tag/field
-  set as the Celery task's kwargs.
+  are fixed keys, not configurable. `matched_rule_id`/`automater_id`/
+  `project_id` are what IoTOps's Celery worker uses to attribute a
+  persisted Event back to a project without a reverse DB lookup
+  (`matched_rule`/Name alone isn't enough — Name isn't required unique).
+  `identifier_keys` is `rc.Identifiers`' *names*, comma-joined (values
+  are already present under their own tag/field keys) — lets IoTOps tell
+  which of a matched metric's flat tags are the rule's dedup identifiers
+  vs. incidental tags like `host`, needed to group raw match/clear events
+  into occurrences (see `iotops-workspace/ROADMAP.md`'s "Events sidebar
+  polish" note). Omitted entirely when a rule has no configured
+  identifiers, same as the other optional tags. The celery output plugin
+  doesn't need to know about any of this; it just forwards the metric's
+  full tag/field set as the Celery task's kwargs.
 - Redis tracks each occurrence's firing state under
-  `automater:firing:{rule_name}:{identifiers_hash}`: the first matching
+  `automater:firing:{rule_name}:{rule_id}:{identifiers_hash}`: the first matching
   metric sets it and emits `flag="match"`; further matches refresh its TTL
   (a heartbeat, not a reset) without re-emitting; the first metric that
   stops matching deletes it and emits `flag="clear"`. A metric that was

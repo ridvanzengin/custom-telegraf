@@ -45,11 +45,15 @@ var sampleConfig string
 // the rest of the Rule's metadata through to whatever consumes the matched
 // metric (the celery output plugin, in v1.1).
 const (
-	matchedRuleTag   = "matched_rule"
-	ruleCategoryTag  = "rule_category"
-	ruleSeverityTag  = "rule_severity"
-	ruleEventTypeTag = "rule_event_type"
-	ruleMessageField = "rule_message"
+	matchedRuleTag    = "matched_rule"
+	matchedRuleIDTag  = "matched_rule_id"
+	automaterIDTag    = "automater_id"
+	projectIDTag      = "project_id"
+	ruleCategoryTag   = "rule_category"
+	ruleSeverityTag   = "rule_severity"
+	ruleEventTypeTag  = "rule_event_type"
+	identifierKeysTag = "identifier_keys"
+	ruleMessageField  = "rule_message"
 
 	// flagTag carries which side of the match/clear transition this event
 	// is. flagValueMatch: the rule just started firing for this occurrence.
@@ -105,6 +109,16 @@ type RuleConfig struct {
 	Enabled     bool   `toml:"enabled"`
 	Priority    int    `toml:"priority"`
 
+	// AutomaterID/ProjectID identify which Automater/Project this rule was
+	// deployed under (from IoTOps's Pydantic DeployedRule, synthesized at
+	// TOML-generation time from the Automater being deployed -- never user
+	// input, and not part of the persisted Rule document itself). Stamped
+	// onto every matched metric (see annotate()) so the Celery worker can
+	// attribute a persisted Event back to a project without a reverse DB
+	// lookup. See iotops-workspace/ROADMAP.md's "Events sidebar" note.
+	AutomaterID string `toml:"automater_id"`
+	ProjectID   string `toml:"project_id"`
+
 	// Table is the measurement name this rule evaluates against (Telegraf's
 	// m.Name(), which equals the TimescaleDB hypertable a topic writes to).
 	// A single Automater's MQTT input can carry more than one measurement
@@ -147,6 +161,12 @@ func (r *Rule) Init() error {
 		}
 		if rc.ID == "" {
 			return fmt.Errorf("rule %q: id is required", rc.Name)
+		}
+		if rc.AutomaterID == "" {
+			return fmt.Errorf("rule %q: automater_id is required", rc.Name)
+		}
+		if rc.ProjectID == "" {
+			return fmt.Errorf("rule %q: project_id is required", rc.Name)
 		}
 		if rc.Table == "" {
 			return fmt.Errorf("rule %q: table is required", rc.Name)
@@ -259,6 +279,14 @@ func (r *Rule) evaluate(rc *RuleConfig, m telegraf.Metric) (string, bool) {
 
 func (r *Rule) annotate(m telegraf.Metric, rc *RuleConfig, flag string) {
 	m.AddTag(matchedRuleTag, rc.Name)
+	// matched_rule (Name) stays for humans reading raw metric output --
+	// matched_rule_id (ID) is what the Celery event consumer actually
+	// attributes an Event by, since Name isn't required unique (see
+	// firingKey's own comment). automater_id/project_id let it do that
+	// without a reverse DB lookup back into Mongo.
+	m.AddTag(matchedRuleIDTag, rc.ID)
+	m.AddTag(automaterIDTag, rc.AutomaterID)
+	m.AddTag(projectIDTag, rc.ProjectID)
 	m.AddTag(flagTag, flag)
 	if rc.Category != "" {
 		m.AddTag(ruleCategoryTag, rc.Category)
@@ -268,6 +296,14 @@ func (r *Rule) annotate(m telegraf.Metric, rc *RuleConfig, flag string) {
 	}
 	if rc.EventType != "" {
 		m.AddTag(ruleEventTypeTag, rc.EventType)
+	}
+	// identifier_keys is the names (not values -- those are already in the
+	// regular tags/fields under their own keys) of rc.Identifiers, so a
+	// downstream consumer can tell which of a matched metric's flat tags
+	// are the rule's dedup identifiers vs. incidental tags like `host`.
+	// Comma-joined since TOML/Celery's tag map is string-valued.
+	if len(rc.Identifiers) > 0 {
+		m.AddTag(identifierKeysTag, strings.Join(rc.Identifiers, ","))
 	}
 	if rc.Message != "" {
 		m.AddField(ruleMessageField, interpolateMessage(rc.Message, m))
