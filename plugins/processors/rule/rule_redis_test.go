@@ -98,6 +98,54 @@ func TestApply_StampsRuleAndAttributionTags(t *testing.T) {
 	}
 }
 
+func TestApply_StampsIdentifierKeysTag(t *testing.T) {
+	rc := swarmRule()
+	rc.Identifiers = []string{"hive_id", "apiary_id"}
+	r, _ := newTestRule(t, []RuleConfig{rc})
+	m := metric.New(
+		"hive_metrics",
+		map[string]string{"hive_id": "hive-1", "apiary_id": "apiary-2"},
+		map[string]interface{}{"temperature": 40.0},
+		fixedTime,
+	)
+
+	out := r.Apply(m)
+
+	if len(out) != 1 {
+		t.Fatalf("expected 1 output metric, got %d", len(out))
+	}
+	got, ok := out[0].GetTag(identifierKeysTag)
+	if !ok || got != "hive_id,apiary_id" {
+		t.Errorf("identifier_keys: got %q (present=%v), want %q", got, ok, "hive_id,apiary_id")
+	}
+}
+
+func TestApply_NoIdentifierKeysTagWhenRuleHasNoIdentifiers(t *testing.T) {
+	rc := RuleConfig{
+		ID:          "rule-2",
+		Name:        "humidity-alert",
+		AutomaterID: "automater-1",
+		ProjectID:   "project-1",
+		Table:       "hive_metrics",
+		Enabled:     true,
+		TTL:         "5m",
+		Conditions: []Condition{
+			{Column: "humidity", Operator: ">", Value: 70.0},
+		},
+	}
+	r, _ := newTestRule(t, []RuleConfig{rc})
+	m := metric.New("hive_metrics", map[string]string{"hive_id": "hive-1"}, map[string]interface{}{"humidity": 80.0}, fixedTime)
+
+	out := r.Apply(m)
+
+	if len(out) != 1 {
+		t.Fatalf("expected 1 output metric, got %d", len(out))
+	}
+	if _, ok := out[0].GetTag(identifierKeysTag); ok {
+		t.Error("expected no identifier_keys tag for a rule with no configured identifiers")
+	}
+}
+
 func TestApply_RepeatMatchIsSuppressed(t *testing.T) {
 	r, _ := newTestRule(t, []RuleConfig{swarmRule()})
 	m := metric.New("hive_metrics", map[string]string{"hive_id": "hive-1"}, map[string]interface{}{"temperature": 40.0}, fixedTime)

@@ -45,14 +45,15 @@ var sampleConfig string
 // the rest of the Rule's metadata through to whatever consumes the matched
 // metric (the celery output plugin, in v1.1).
 const (
-	matchedRuleTag   = "matched_rule"
-	matchedRuleIDTag = "matched_rule_id"
-	automaterIDTag   = "automater_id"
-	projectIDTag     = "project_id"
-	ruleCategoryTag  = "rule_category"
-	ruleSeverityTag  = "rule_severity"
-	ruleEventTypeTag = "rule_event_type"
-	ruleMessageField = "rule_message"
+	matchedRuleTag    = "matched_rule"
+	matchedRuleIDTag  = "matched_rule_id"
+	automaterIDTag    = "automater_id"
+	projectIDTag      = "project_id"
+	ruleCategoryTag   = "rule_category"
+	ruleSeverityTag   = "rule_severity"
+	ruleEventTypeTag  = "rule_event_type"
+	identifierKeysTag = "identifier_keys"
+	ruleMessageField  = "rule_message"
 
 	// flagTag carries which side of the match/clear transition this event
 	// is. flagValueMatch: the rule just started firing for this occurrence.
@@ -295,6 +296,14 @@ func (r *Rule) annotate(m telegraf.Metric, rc *RuleConfig, flag string) {
 	}
 	if rc.EventType != "" {
 		m.AddTag(ruleEventTypeTag, rc.EventType)
+	}
+	// identifier_keys is the names (not values -- those are already in the
+	// regular tags/fields under their own keys) of rc.Identifiers, so a
+	// downstream consumer can tell which of a matched metric's flat tags
+	// are the rule's dedup identifiers vs. incidental tags like `host`.
+	// Comma-joined since TOML/Celery's tag map is string-valued.
+	if len(rc.Identifiers) > 0 {
+		m.AddTag(identifierKeysTag, strings.Join(rc.Identifiers, ","))
 	}
 	if rc.Message != "" {
 		m.AddField(ruleMessageField, interpolateMessage(rc.Message, m))

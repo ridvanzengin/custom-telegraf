@@ -103,7 +103,8 @@ The two existing custom plugins' config shape is settled (see
     priority = 0
     table = "hive_metrics"    # measurement/hypertable this rule evaluates against
     ttl = "5m"                # Go duration string, time.ParseDuration; defaults to 5m
-    identifiers = ["device_id"]  # tag/field names hashed into the firing-state key, in order
+    identifiers = ["device_id"]  # tag/field names hashed into the firing-state key, in order;
+                                  # names (not values) also stamped as the identifier_keys tag
 
     [[processors.rule.rules.conditions]]
       column = "temperature"   # column/field name on `table`
@@ -134,15 +135,22 @@ Notes for anyone touching either plugin:
   entirely for any metric whose `telegraf.Metric.Name()` doesn't match.
 - On a match or clear, the rule processor stamps `matched_rule` (Name),
   `matched_rule_id` (ID), `automater_id`, `project_id`, `flag` (`"match"`
-  or `"clear"`), `rule_category`, `rule_severity`, `rule_event_type` tags
-  and a `rule_message` field (its `{field}` placeholders already
-  interpolated against the metric) onto it — these are fixed keys, not
-  configurable. `matched_rule_id`/`automater_id`/`project_id` are what
-  IoTOps's Celery worker uses to attribute a persisted Event back to a
-  project without a reverse DB lookup (`matched_rule`/Name alone isn't
-  enough — Name isn't required unique). The celery output plugin doesn't
-  need to know about any of this; it just forwards the metric's full
-  tag/field set as the Celery task's kwargs.
+  or `"clear"`), `rule_category`, `rule_severity`, `rule_event_type`,
+  `identifier_keys` tags and a `rule_message` field (its `{field}`
+  placeholders already interpolated against the metric) onto it — these
+  are fixed keys, not configurable. `matched_rule_id`/`automater_id`/
+  `project_id` are what IoTOps's Celery worker uses to attribute a
+  persisted Event back to a project without a reverse DB lookup
+  (`matched_rule`/Name alone isn't enough — Name isn't required unique).
+  `identifier_keys` is `rc.Identifiers`' *names*, comma-joined (values
+  are already present under their own tag/field keys) — lets IoTOps tell
+  which of a matched metric's flat tags are the rule's dedup identifiers
+  vs. incidental tags like `host`, needed to group raw match/clear events
+  into occurrences (see `iotops-workspace/ROADMAP.md`'s "Events sidebar
+  polish" note). Omitted entirely when a rule has no configured
+  identifiers, same as the other optional tags. The celery output plugin
+  doesn't need to know about any of this; it just forwards the metric's
+  full tag/field set as the Celery task's kwargs.
 - Redis tracks each occurrence's firing state under
   `automater:firing:{rule_name}:{rule_id}:{identifiers_hash}`: the first matching
   metric sets it and emits `flag="match"`; further matches refresh its TTL
