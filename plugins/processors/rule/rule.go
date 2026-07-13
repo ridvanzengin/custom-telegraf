@@ -53,6 +53,7 @@ const (
 	ruleSeverityTag   = "rule_severity"
 	ruleEventTypeTag  = "rule_event_type"
 	identifierKeysTag = "identifier_keys"
+	resolveModeTag    = "resolve_mode"
 	ruleMessageField  = "rule_message"
 
 	// flagTag carries which side of the match/clear transition this event
@@ -61,6 +62,15 @@ const (
 	flagTag        = "flag"
 	flagValueMatch = "match"
 	flagValueClear = "clear"
+
+	// resolveModeAuto (default): a clear event auto-fires the moment a
+	// condition stops matching, same as every rule behaved before this
+	// field existed. resolveModeManual: evaluate() never auto-clears --
+	// the firing key is held (refreshed only by repeat-match heartbeats)
+	// until IoTOps's backend deletes it via a manual resolve action. See
+	// iotops-workspace/ROADMAP.md's "Event resolution mode" note.
+	resolveModeAuto   = "auto"
+	resolveModeManual = "manual"
 )
 
 // messagePlaceholder matches {name} placeholders in a Rule's Message
@@ -108,6 +118,12 @@ type RuleConfig struct {
 	Message     string `toml:"message"`
 	Enabled     bool   `toml:"enabled"`
 	Priority    int    `toml:"priority"`
+
+	// ResolveMode: "auto" (default, including "") auto-clears the moment a
+	// condition stops matching, same as every rule before this field
+	// existed. "manual" never auto-clears -- see resolveModeManual's own
+	// comment. Validated in Init(), read in evaluate().
+	ResolveMode string `toml:"resolve_mode"`
 
 	// AutomaterID/ProjectID identify which Automater/Project this rule was
 	// deployed under (from IoTOps's Pydantic DeployedRule, synthesized at
@@ -185,6 +201,13 @@ func (r *Rule) Init() error {
 					"rule %q: condition %d: join must be AND or OR, got %q", rc.Name, j+1, c.Join,
 				)
 			}
+		}
+		switch rc.ResolveMode {
+		case "", resolveModeAuto, resolveModeManual:
+		default:
+			return fmt.Errorf(
+				"rule %q: resolve_mode must be %q or %q, got %q", rc.Name, resolveModeAuto, resolveModeManual, rc.ResolveMode,
+			)
 		}
 		if rc.TTL == "" {
 			rc.ttl = defaultTTL
@@ -271,6 +294,12 @@ func (r *Rule) evaluate(rc *RuleConfig, m telegraf.Metric) (string, bool) {
 		}
 		return "", false // still firing, already reported -- suppress the repeat
 	}
+	if rc.ResolveMode == resolveModeManual {
+		// Never auto-clear: leave the firing key exactly as it is (no
+		// delete, no clear event) until an external manual resolve
+		// deletes it. See resolveModeManual's own comment.
+		return "", false
+	}
 	if r.clearFiring(rc, m) {
 		return flagValueClear, true
 	}
@@ -305,6 +334,13 @@ func (r *Rule) annotate(m telegraf.Metric, rc *RuleConfig, flag string) {
 	if len(rc.Identifiers) > 0 {
 		m.AddTag(identifierKeysTag, strings.Join(rc.Identifiers, ","))
 	}
+	// Always the *effective* value ("auto" if unset), never empty, so
+	// IoTOps's consumer never has to special-case a blank tag.
+	resolveMode := rc.ResolveMode
+	if resolveMode == "" {
+		resolveMode = resolveModeAuto
+	}
+	m.AddTag(resolveModeTag, resolveMode)
 	if rc.Message != "" {
 		m.AddField(ruleMessageField, interpolateMessage(rc.Message, m))
 	}
