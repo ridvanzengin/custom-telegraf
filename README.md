@@ -37,33 +37,51 @@ side changes the shape, the other needs a matching update.
 
 ## Status
 
-The build toolchain works end-to-end: `go.mod` depends on
-`github.com/influxdata/telegraf` as a real, pinned module; `cmd/telegraf/`
-is upstream's own CLI/agent-runner source, copied in and adapted (see
-`cmd/telegraf/version.go`) since Go forbids importing another module's
-`internal/` packages from outside that module; both custom plugins
-register correctly (`telegraf plugins processors|outputs` lists `rule` and
-`celery`); and a real MQTT message has been run through the compiled
-binary end-to-end (input → `processors.rule` → `outputs.celery`),
-confirmed via container logs. The Dockerfile builds a working image (with
-BuildKit cache mounts so incremental builds are ~30s instead of ~5min).
+Both plugins have real, production logic, not stubs. The build toolchain
+works end-to-end: `go.mod` depends on `github.com/influxdata/telegraf` as
+a real, pinned module; `cmd/telegraf/` is upstream's own CLI/agent-runner
+source, copied in and adapted (see `cmd/telegraf/version.go`) since Go
+forbids importing another module's `internal/` packages from outside that
+module; both custom plugins register correctly (`telegraf plugins
+processors|outputs` lists `rule` and `celery`). The Dockerfile builds a
+working image (with BuildKit cache mounts so incremental builds are ~30s
+instead of ~5min).
 
-**What's still a stub, not real logic**: `processors/rule` currently
-passes every metric through unchanged (no rule evaluation, no Redis dedup
-yet), and `outputs/celery` currently just logs how many metrics it would
-enqueue (no real Celery task envelope over Redis yet). Both are marked
-with `TODO` comments at their real implementation sites
-(`plugins/processors/rule/rule.go`, `plugins/outputs/celery/celery.go`).
-The exact config field shapes (rules JSON, Redis connection settings, TTL,
-task/queue naming) are also not yet finalized — see the "Relationship to
+**`processors/rule`**: evaluates every enabled rule on a matching table
+independently (not first-match-wins), with per-condition `AND`/`OR`
+chains folded strictly left-to-right (`a==1 AND b>3 OR c<5` is
+expressible), condition lookups checking both tags and fields. Firing
+state — whether a rule is newly matching, still matching (a suppressed
+repeat), or has just cleared — is tracked in Redis (`SETNX`-with-TTL /
+`DEL`), scoped by Rule `id` and a SHA-256 hash of its configured
+`identifiers`. On a match or clear it stamps `matched_rule`/
+`matched_rule_id`/`rule_category`/`rule_severity`/`rule_event_type`/
+`identifier_keys` tags and an interpolated `rule_message` field onto the
+metric.
+
+**`outputs/celery`**: enqueues a real Celery protocol v2 task envelope,
+`LPUSH`ed onto Redis, consumed by an unmodified Python `celery` worker
+with no compatibility shim.
+
+Verified end-to-end against real Mosquitto + Redis + a real Python
+`celery` worker, not just unit-level — see
+`iotops-workspace/ROADMAP.md`'s "Where things actually stand" entry. Both
+plugins have unit and Redis-backed integration test coverage
+(`plugins/processors/rule/rule_test.go` +
+`plugins/processors/rule/rule_redis_test.go`,
+`plugins/outputs/celery/celery_test.go`).
+
+The config field shapes (rules JSON, Redis connection settings, TTL,
+task/queue naming) are finalized and live — see the "Relationship to
 IoTOps" section above for why that shape is a cross-repo contract, not
 this repo's to decide alone.
 
 ## Workspace layout
 
-Expected to live as a sibling of `IoTOps/` under the same parent directory
-(e.g. `~/personal/{IoTOps,custom-telegraf}`), so a single development
-session has filesystem access to both repos.
+Lives as a subdirectory of the `iotops-workspace` coordination repo,
+alongside `IoTOps/` as a sibling subdirectory (`iotops-workspace/{IoTOps,
+custom-telegraf}`) — each independently git-tracked with its own remote —
+so a single development session has filesystem access to both.
 
 ## Adding another custom plugin
 

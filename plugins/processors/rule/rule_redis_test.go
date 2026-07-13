@@ -249,7 +249,7 @@ func TestApply_TwoRulesOnSameTableEvaluatedIndependently(t *testing.T) {
 		ProjectID:   "project-1",
 		Table:       "hive_metrics",
 		Enabled:     true,
-		TTL:     "5m",
+		TTL:         "5m",
 		Conditions: []Condition{
 			{Column: "humidity", Operator: ">", Value: 70.0},
 		},
@@ -338,6 +338,79 @@ func TestTrySetFiring_TTLExpiryAllowsFreshMatchWithNoClear(t *testing.T) {
 	}
 	if len(second) != 1 || mustFlag(t, second[0]) != flagValueMatch {
 		t.Error("expected a fresh match after TTL expiry, not a suppressed repeat")
+	}
+}
+
+func TestApply_ManualResolveNeverAutoClears(t *testing.T) {
+	rc := swarmRule()
+	rc.ResolveMode = resolveModeManual
+	r, mr := newTestRule(t, []RuleConfig{rc})
+	matching := metric.New("hive_metrics", map[string]string{"hive_id": "hive-1"}, map[string]interface{}{"temperature": 40.0}, fixedTime)
+	notMatching := metric.New("hive_metrics", map[string]string{"hive_id": "hive-1"}, map[string]interface{}{"temperature": 20.0}, fixedTime)
+
+	out1 := r.Apply(matching)    // match
+	out2 := r.Apply(notMatching) // condition clears -- must NOT emit a clear event
+
+	if len(out1) != 1 || mustFlag(t, out1[0]) != flagValueMatch {
+		t.Fatal("expected the first match to fire")
+	}
+	if len(out2) != 0 {
+		t.Fatalf("expected a manual-resolve rule to never auto-emit a clear, got %d events", len(out2))
+	}
+
+	key := firingKey(&r.Rules[0], matching)
+	if !mr.Exists(key) {
+		t.Error("expected the firing key to still exist -- manual-resolve must hold it, not delete it")
+	}
+
+	// A repeat match while still "held" stays suppressed, same as ordinary
+	// still-firing dedup -- manual-resolve doesn't change that half.
+	out3 := r.Apply(matching)
+	if len(out3) != 0 {
+		t.Errorf("expected a repeat match to stay suppressed while the firing key is held, got %d events", len(out3))
+	}
+}
+
+func TestApply_ManualResolveStampsResolveModeTag(t *testing.T) {
+	rc := swarmRule()
+	rc.ResolveMode = resolveModeManual
+	r, _ := newTestRule(t, []RuleConfig{rc})
+	m := metric.New("hive_metrics", map[string]string{"hive_id": "hive-1"}, map[string]interface{}{"temperature": 40.0}, fixedTime)
+
+	out := r.Apply(m)
+
+	if len(out) != 1 {
+		t.Fatalf("expected 1 output metric, got %d", len(out))
+	}
+	got, ok := out[0].GetTag(resolveModeTag)
+	if !ok || got != resolveModeManual {
+		t.Errorf("resolve_mode: got %q (present=%v), want %q", got, ok, resolveModeManual)
+	}
+}
+
+func TestApply_UnsetResolveModeStampsAutoTag(t *testing.T) {
+	r, _ := newTestRule(t, []RuleConfig{swarmRule()}) // ResolveMode left unset
+	m := metric.New("hive_metrics", map[string]string{"hive_id": "hive-1"}, map[string]interface{}{"temperature": 40.0}, fixedTime)
+
+	out := r.Apply(m)
+
+	if len(out) != 1 {
+		t.Fatalf("expected 1 output metric, got %d", len(out))
+	}
+	got, ok := out[0].GetTag(resolveModeTag)
+	if !ok || got != resolveModeAuto {
+		t.Errorf("resolve_mode: got %q (present=%v), want %q (empty must default to auto)", got, ok, resolveModeAuto)
+	}
+}
+
+func TestInit_RejectsInvalidResolveMode(t *testing.T) {
+	rc := swarmRule()
+	rc.ResolveMode = "sometimes"
+	mr := miniredis.RunT(t)
+	r := &Rule{RedisHost: mr.Host(), RedisPort: mustAtoi(t, mr.Port()), Rules: []RuleConfig{rc}, Log: testutil.Logger{}}
+
+	if err := r.Init(); err == nil {
+		t.Error("expected Init() to reject an invalid resolve_mode value, got nil error")
 	}
 }
 
