@@ -262,6 +262,36 @@ func (r *Rule) Init() error {
 // repeat match being suppressed) contributes nothing. Everything else is
 // dropped; this plugin's whole purpose is filtering telemetry down to
 // state *transitions*, not general-purpose passthrough processing.
+//
+// Every input metric m is explicitly Drop()ped, unconditionally -- this is
+// required, not cosmetic, and not the same thing as the zero-matches case
+// alone. m itself is *never* included in out (only tagged Copy()s of it
+// are, since a single m can independently produce zero, one, or several
+// output events -- see above), so from telegraf's tracking-metric
+// bookkeeping's perspective m is *always* an input that produced no
+// directly-corresponding output, matches or not. A tracking-wrapped
+// metric's Copy() (github.com/influxdata/telegraf/metric's
+// trackingMetric.Copy(), not the plain metric.Copy() this comment might
+// suggest) correctly increments the shared reference count for each copy
+// made -- but m's own original reference is never decremented unless
+// something explicitly calls Accept/Reject/Drop on m itself, which
+// nothing else in this pipeline does. Skip that call (e.g. gating it on
+// "no rule matched") and m's reference leaks forever every time a rule
+// *does* match, not just when none do.
+//
+// docs/METRICS.md: mqtt/kafka/amqp inputs use tracking metrics so the
+// broker delivery isn't acknowledged until telegraf confirms the metric
+// reached (or was intentionally dropped by) every output. A leaked
+// reference means that acknowledgment never completes. For a
+// low-throughput source this is invisible for a long time (mqtt's default
+// QoS 0 doesn't require broker acks at all; kafka's
+// max_undelivered_messages defaults to 1000, taking a while to exhaust)
+// but amqp's default prefetch_count of 50 hits the wall almost immediately
+// -- confirmed live: without this call, an Automater watching an
+// amqp-sourced table stops receiving any new messages within seconds of
+// hitting 50 unacknowledged, while its Collector sibling (a different
+// Telegraf process, no rule processor in its pipeline) keeps consuming
+// normally. See iotops-workspace/ROADMAP.md's data-sources entry.
 func (r *Rule) Apply(in ...telegraf.Metric) []telegraf.Metric {
 	out := make([]telegraf.Metric, 0, len(in))
 	for _, m := range in {
@@ -278,6 +308,7 @@ func (r *Rule) Apply(in ...telegraf.Metric) []telegraf.Metric {
 			r.annotate(event, rc, flag)
 			out = append(out, event)
 		}
+		m.Drop()
 	}
 	return out
 }

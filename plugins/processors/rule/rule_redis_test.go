@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/influxdata/telegraf"
 	"github.com/influxdata/telegraf/metric"
 	"github.com/influxdata/telegraf/testutil"
 )
@@ -210,6 +211,69 @@ func TestApply_MatchClearMatchCycle(t *testing.T) {
 	}
 	if len(out4) != 1 || mustFlag(t, out4[0]) != flagValueMatch {
 		t.Errorf("4th apply: expected a fresh match event (not suppressed)")
+	}
+}
+
+// Regression test for the tracking-metric leak: Apply() must Drop() every
+// input metric, since only Copy()s of it are ever returned in out. A
+// tracking-wrapped metric (as mqtt/kafka/amqp inputs use, see
+// docs/METRICS.md) that's never explicitly resolved leaks its delivery
+// tracking forever, eventually stalling the input once its broker-side
+// flow-control limit is exhausted -- amqp's default prefetch_count of 50
+// hits that wall almost immediately. See Apply()'s own comment and
+// iotops-workspace/ROADMAP.md's data-sources entry.
+func TestApply_CompletesTrackingForNonMatchingMetric(t *testing.T) {
+	r, _ := newTestRule(t, []RuleConfig{swarmRule()})
+	base := metric.New("hive_metrics", map[string]string{"hive_id": "hive-1"}, map[string]interface{}{"temperature": 20.0}, fixedTime) // doesn't match
+
+	notified := make(chan telegraf.DeliveryInfo, 1)
+	tracked, _ := metric.WithTracking(base, func(info telegraf.DeliveryInfo) { notified <- info })
+
+	out := r.Apply(tracked)
+	if len(out) != 0 {
+		t.Fatalf("expected no rule output for a non-matching metric, got %d", len(out))
+	}
+
+	select {
+	case info := <-notified:
+		if !info.Delivered() {
+			t.Error("expected the dropped metric to report Delivered() == true")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("tracking was never completed -- Apply() didn't resolve the input metric's tracking reference")
+	}
+}
+
+// Same reasoning as above, but for the "at least one rule matched" case --
+// the *original* tracked metric's own reference must still resolve even
+// though a Copy() of it was separately returned in out, since m itself
+// (as opposed to its copy) is still never part of out.
+func TestApply_CompletesTrackingForMatchingMetric(t *testing.T) {
+	r, _ := newTestRule(t, []RuleConfig{swarmRule()})
+	base := metric.New("hive_metrics", map[string]string{"hive_id": "hive-1"}, map[string]interface{}{"temperature": 40.0}, fixedTime) // matches
+
+	notified := make(chan telegraf.DeliveryInfo, 1)
+	tracked, _ := metric.WithTracking(base, func(info telegraf.DeliveryInfo) { notified <- info })
+
+	out := r.Apply(tracked)
+	if len(out) != 1 {
+		t.Fatalf("expected 1 rule output for a matching metric, got %d", len(out))
+	}
+	// The copy returned in `out` still holds its own live tracking
+	// reference (trackingMetric.Copy() increments the shared refcount) --
+	// resolve it the same way the real telegraf agent would (Accept, once
+	// written to an output), isolating this assertion to m's own
+	// reference specifically.
+	out[0].Accept()
+
+	select {
+	case <-notified:
+		// Tracking completed -- both m's own reference and the copy's
+		// were resolved. Before the Drop() fix, this never fired: m's
+		// own reference stayed live forever even after its copy was
+		// accepted.
+	case <-time.After(time.Second):
+		t.Fatal("tracking was never completed -- Apply() didn't resolve the original metric's own reference even though its copy was returned and accepted")
 	}
 }
 
