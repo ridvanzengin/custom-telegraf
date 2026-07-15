@@ -76,6 +76,21 @@ task/queue naming) are finalized and live — see the "Relationship to
 IoTOps" section above for why that shape is a cross-repo contract, not
 this repo's to decide alone.
 
+## Prerequisites
+
+- Go 1.26+ (see `go.mod`)
+- Docker, for building the image (BuildKit cache mounts keep incremental
+  builds to ~30s instead of ~5min)
+
+## Testing
+
+```bash
+go test ./...
+```
+
+Redis-backed tests (`plugins/processors/rule/rule_redis_test.go`) run
+against an in-process fake (`miniredis`) — no real Redis instance needed.
+
 ## Workspace layout
 
 Lives as a subdirectory of the `iotops-workspace` coordination repo,
@@ -90,3 +105,18 @@ Go `internal/`-package restriction that shapes this repo's whole
 structure, the steps to add a new plugin, and how to verify it. A Claude
 Code project skill (`.claude/skills/add-plugin/`) captures the same
 recipe for future AI-assisted sessions.
+
+## Contributing
+
+Issues and pull requests are welcome. Since the config shapes these
+plugins parse are a cross-repo contract with
+[IoTOps](https://github.com/ridvanzengin/IoTOps) (see "Relationship to
+IoTOps" above), please open an issue first for any change to a plugin's
+config fields so the two repos can stay in lockstep.
+
+## License
+
+MIT — see [LICENSE](LICENSE). `cmd/telegraf/` is copied and adapted from
+upstream [Telegraf](https://github.com/influxdata/telegraf), also
+MIT-licensed; its original copyright notice is preserved in that
+`LICENSE` file.
