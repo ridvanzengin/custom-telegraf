@@ -64,9 +64,10 @@ metric.
 with no compatibility shim.
 
 Verified end-to-end against real Mosquitto + Redis + a real Python
-`celery` worker, not just unit-level — see
-`iotops-workspace/ROADMAP.md`'s "Where things actually stand" entry. Both
-plugins have unit and Redis-backed integration test coverage
+`celery` worker, not just unit-level — see IoTOps's
+[`CHANGELOG.md`](https://github.com/ridvanzengin/IoTOps/blob/main/CHANGELOG.md)
+for dated history. Both plugins have unit and Redis-backed integration
+test coverage
 (`plugins/processors/rule/rule_test.go` +
 `plugins/processors/rule/rule_redis_test.go`,
 `plugins/outputs/celery/celery_test.go`).
